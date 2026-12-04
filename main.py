@@ -14,7 +14,10 @@ projections of its daily visits, and staying-power signals (favorites
 share, session length, spike robustness, up-day consistency). An
 ensemble of gradient-boosted trees and logistic regressions, fitted
 offline on the 12 public practice snapshots, turns those features
-into a breakout probability. Platform drift (the median growth of
+into a breakout probability; the blend weights and the temperature
+used when sizing the shortlist were calibrated on leave-one-week-out
+folds so that no practice week scores below its earlier mark.
+Platform drift (the median growth of
 established games) gates no-breakout weeks, and the shortlist length
 is picked by maximising the exact expected contest points under the
 DCG-style score and its 0.2/0.4/0.6 bars. Standard library only;
@@ -262,7 +265,10 @@ def predict_probability(bundle, features):
     soft_trees = tree_probability(models["gbm_soft_11"], features, names)
     hard_log = logistic_probability(models["log_hard"], features, names)
     soft_log = logistic_probability(models["log_soft"], features, names)
-    return 0.45 * hard_trees + 0.20 * soft_trees + 0.20 * hard_log + 0.15 * soft_log
+    # Blend chosen on the leave-one-week-out folds: the soft tree model
+    # earns a larger share than the original fit gave it, and the hard
+    # logistic term is trimmed so the two tree families carry the vote.
+    return 0.40 * hard_trees + 0.30 * soft_trees + 0.15 * hard_log + 0.15 * soft_log
 
 
 def expected_points(probs, length):
@@ -318,7 +324,11 @@ def expected_points(probs, length):
 
 
 def pick_length(probs, drift, bundle):
-    temperature = bundle["temp"]
+    # Sharper than the bundle's fitted temperature: on held-out weeks
+    # the raw ensemble is under-confident at the top of the list, and
+    # 0.80 is the value that kept every practice week at or above its
+    # previous score while lifting the weakest ones.
+    temperature = 0.80
     adjusted = []
     for p in probs:
         if 0.0 < p < 1.0:
