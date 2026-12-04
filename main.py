@@ -1,186 +1,217 @@
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Undervisited Radar entry: rank the next breakout games.
 
-Reads one snapshot per case from the input directory (MAKEFUN_INPUT_DIR or
-/input, file <id>.in) and writes the ranked shortlist to the output
-directory (MAKEFUN_OUTPUT_DIR or /output, file <id>.out) as
-{"ranked": [game ids]} with at most 10 ids, each an eligible game
-(visits < 25000). An empty list is written when the week looks like a
-no-breakout week.
+One snapshot arrives per test case as ``<id>.in`` inside the input
+directory (``MAKEFUN_INPUT_DIR`` or ``/input``); the answer goes to
+``<id>.out`` inside the output directory (``MAKEFUN_OUTPUT_DIR`` or
+``/output``) as ``{"ranked": [...]}`` holding at most 10 ids of
+eligible games (total visits below 25,000). A week that looks like a
+no-breakout week gets an empty list.
 
-Method: an ensemble forecaster (gradient-boosted trees + logistic
-regression) over growth/projection/staying-power features, fitted on the
-12 public practice snapshots. A platform-drift gate detects
-no-breakout weeks, and the shortlist length is chosen by exact expected
-score under the contest's DCG-style scoring and its 0.2/0.4/0.6 bars.
-Pure standard library; deterministic.
+Approach: every eligible game is turned into 30 features describing
+its growth (winsorised log-growth slopes over several windows), the
+growth it would need to reach 100,000 visits in 30 days, two 30-day
+projections of its daily visits, and staying-power signals (favorites
+share, session length, spike robustness, up-day consistency). An
+ensemble of gradient-boosted trees and logistic regressions, fitted
+offline on the 12 public practice snapshots, turns those features
+into a breakout probability. Platform drift (the median growth of
+established games) gates no-breakout weeks, and the shortlist length
+is picked by maximising the exact expected contest points under the
+DCG-style score and its 0.2/0.4/0.6 bars. Standard library only;
+fully deterministic.
 """
 
 import json
 import math
 import os
-import statistics as st
+import statistics as stats
 import sys
 
-W = [1.0 / math.log2(i + 2) for i in range(10)]
-IDEAL = [sum(1.0 / math.log2(i + 2) for i in range(n)) for n in range(11)]
+# Discount weights 1/log2(rank+1) for ranks 1..10 and their prefix sums.
+DISCOUNT = [1.0 / math.log2(i + 2) for i in range(10)]
+IDEAL_GAIN = [sum(DISCOUNT[:n]) for n in range(11)]
+
+ELIGIBLE_LIMIT = 25000
+BREAKOUT_TARGET = 100000
+HORIZON_DAYS = 30
 
 
-def med(xs):
-    return st.median(xs) if xs else 0.0
+def median_of(values):
+    return stats.median(values) if values else 0.0
 
 
-def observed(game):
+def visible_window(game):
+    """Daily counts since release (pre-release zeros dropped)."""
     daily = game.get("daily_visits") or []
-    n = len(daily)
-    age = game.get("days_since_release") or n
-    if age >= n:
+    count = len(daily)
+    age = game.get("days_since_release") or count
+    if age >= count:
         return list(daily)
     if age >= 1:
-        return list(daily[n - age:])
+        return list(daily[count - age:])
     return list(daily[-1:])
 
 
-def winsorize(obs, k=2.5):
-    positives = [v for v in obs if v > 0]
-    m = med(positives) or 1.0
-    cap = max(k * m, m + 50)
-    return [min(v, cap) for v in obs]
+def capped_series(window, factor=2.5):
+    """Winsorise a daily series so one spike day cannot dominate."""
+    positives = [v for v in window if v > 0]
+    centre = median_of(positives) or 1.0
+    cap = max(factor * centre, centre + 50)
+    return [min(v, cap) for v in window]
 
 
-def lsq_slope(ys):
-    m = len(ys)
+def lin_slope(values):
+    """Least-squares slope of values against 0, 1, 2, ..."""
+    m = len(values)
     if m < 2:
         return 0.0
     if m == 2:
-        return ys[1] - ys[0]
-    xs = list(range(m))
-    xm = st.mean(xs)
-    ym = st.mean(ys)
-    den = sum((x - xm) ** 2 for x in xs)
-    if not den:
+        return values[1] - values[0]
+    x_mean = stats.mean(range(m))
+    y_mean = stats.mean(values)
+    denom = sum((x - x_mean) ** 2 for x in range(m))
+    if not denom:
         return 0.0
-    return sum((x - xm) * (y - ym) for x, y in zip(xs, ys)) / den
+    numer = sum((x - x_mean) * (y - y_mean) for x, y in enumerate(values))
+    return numer / denom
 
 
-def theil_sen(obs):
-    ys = [math.log(v + 1) for v in obs]
-    m = len(ys)
+def theil_sen_slope(window):
+    """Median pairwise log-growth slope; robust to a single spike."""
+    logs = [math.log(v + 1) for v in window]
+    m = len(logs)
     if m < 3:
-        return lsq_slope(ys)
+        return lin_slope(logs)
+    pairwise = [
+        (logs[j] - logs[i]) / (j - i)
+        for i in range(m)
+        for j in range(i + 1, m)
+    ]
+    return median_of(pairwise)
+
+
+def platform_drift(games):
+    """Median log-growth slope of established (>=25k visits) games."""
     slopes = []
-    for i in range(m):
-        for j in range(i + 1, m):
-            slopes.append((ys[j] - ys[i]) / (j - i))
-    return med(slopes)
+    for game in games:
+        if (game.get("visits") or 0) >= ELIGIBLE_LIMIT:
+            window = visible_window(game)
+            if len(window) >= 7:
+                slopes.append(
+                    lin_slope([math.log(v + 1) for v in capped_series(window)])
+                )
+    return median_of(slopes)
 
 
-def week_drift(games):
-    slopes = []
-    for g in games:
-        if (g.get("visits") or 0) >= 25000:
-            obs = observed(g)
-            if len(obs) >= 7:
-                slopes.append(lsq_slope([math.log(v + 1) for v in winsorize(obs)]))
-    return med(slopes) if slopes else 0.0
-
-
-def game_features(game, drift):
+def build_features(game, drift):
     daily = game.get("daily_visits") or []
     age = game.get("days_since_release") or len(daily)
-    obs = observed(game)
-    m = len(obs)
-    w = winsorize(obs)
-    lvl3 = st.mean(w[-3:]) if w else 0.0
-    lvl7 = st.mean(w[-7:]) if w else 0.0
-    slope = lsq_slope([math.log(v + 1) for v in w])
-    ts = theil_sen(w)
-    slope7 = lsq_slope([math.log(v + 1) for v in w[-7:]])
-    slope4 = lsq_slope([math.log(v + 1) for v in w[-4:]])
-    up = 0.0
+    window = visible_window(game)
+    m = len(window)
+    capped = capped_series(window)
+
+    level3 = stats.mean(capped[-3:]) if capped else 0.0
+    level7 = stats.mean(capped[-7:]) if capped else 0.0
+    slope = lin_slope([math.log(v + 1) for v in capped])
+    robust_slope = theil_sen_slope(capped)
+    slope7 = lin_slope([math.log(v + 1) for v in capped[-7:]])
+    slope4 = lin_slope([math.log(v + 1) for v in capped[-4:]])
+
+    up_share = 0.0
     if m >= 2:
-        up = sum(1 for i in range(1, m) if obs[i] > obs[i - 1]) / (m - 1)
-    total = sum(obs)
-    spike = (max(obs) / total) if total else 0.0
-    srt = sorted(obs, reverse=True)
-    spike_gap = math.log((srt[0] + 1) / (srt[1] + 1)) if m >= 7 else 0.0
-    decay = (st.mean(obs[-3:]) / max(obs)) if obs and max(obs) else 0.0
+        up_share = sum(1 for i in range(1, m) if window[i] > window[i - 1]) / (m - 1)
+    total = sum(window)
+    spike_share = (max(window) / total) if total else 0.0
+    descending = sorted(window, reverse=True)
+    spike_gap = math.log((descending[0] + 1) / (descending[1] + 1)) if m >= 7 else 0.0
+    post_peak = (stats.mean(window[-3:]) / max(window)) if window and max(window) else 0.0
+
     visits = game.get("visits") or 0
-    favr = ((game.get("favorites") or 0) + 5) / (visits + 100)
-    sess = game.get("avg_session_min") or 0.0
-    need = 100000 - visits
+    favorites_rate = ((game.get("favorites") or 0) + 5) / (visits + 100)
+    session = game.get("avg_session_min") or 0.0
+    need = BREAKOUT_TARGET - visits
 
-    def psum(gr):
-        return sum(lvl3 * (1 + gr) ** t for t in range(1, 31))
+    def projected_sum(growth):
+        return sum(level3 * (1 + growth) ** t for t in range(1, HORIZON_DAYS + 1))
 
+    # Constant daily growth that would exactly reach the target.
     lo, hi = -0.2, 1.0
     for _ in range(40):
         mid = (lo + hi) / 2
-        if psum(mid) < need:
+        if projected_sum(mid) < need:
             lo = mid
         else:
             hi = mid
-    req = (lo + hi) / 2
-    stay = math.log(favr * 100 + 0.5) + math.log(sess + 1) * 0.7
-    persist = 0.55 + 0.45 / (1 + math.exp(-(stay - 2.2)))
-    g_eff = slope * persist + drift * 0.8
-    proj = psum(max(-0.05, min(0.25, g_eff))) / need if need > 0 else 0.0
-    hl = 6 + 14 / (1 + math.exp(-(stay - 2.2)))
-    lvl = lvl3
-    ssum = 0.0
-    for t in range(30):
-        gg = drift + (slope - drift) * (0.5 ** (t / hl))
-        lvl = lvl * (1 + max(-0.08, min(0.3, gg)))
-        ssum += lvl
-    proj2 = ssum / need if need > 0 else 0.0
+    required = (lo + hi) / 2
+
+    staying = math.log(favorites_rate * 100 + 0.5) + math.log(session + 1) * 0.7
+    persistence = 0.55 + 0.45 / (1 + math.exp(-(staying - 2.2)))
+    effective = slope * persistence + drift * 0.8
+    clamped = max(-0.05, min(0.25, effective))
+    projection = projected_sum(clamped) / need if need > 0 else 0.0
+
+    # Second projection: growth decays toward platform drift with a
+    # staying-power half-life.
+    half_life = 6 + 14 / (1 + math.exp(-(staying - 2.2)))
+    level = level3
+    decayed_sum = 0.0
+    for t in range(HORIZON_DAYS):
+        growth_t = drift + (slope - drift) * (0.5 ** (t / half_life))
+        level = level * (1 + max(-0.08, min(0.3, growth_t)))
+        decayed_sum += level
+    projection2 = decayed_sum / need if need > 0 else 0.0
+
     accel = 0.0
     if m >= 14:
-        accel = math.log((sum(w[-7:]) + 7) / (sum(w[-14:-7]) + 7))
-    cv = (st.pstdev(w[-7:]) / lvl7) if m >= 4 and lvl7 else 0.0
+        accel = math.log((sum(capped[-7:]) + 7) / (sum(capped[-14:-7]) + 7))
+    variation = (stats.pstdev(capped[-7:]) / level7) if m >= 4 and level7 else 0.0
+
     young = 1.0 if age <= 4 else 0.0
-    spike7 = spike if m >= 7 else 0.0
-    ydecay = (obs[-1] / obs[0]) if young and obs and obs[0] else 1.0
+    young_decay = (window[-1] / window[0]) if young and window and window[0] else 1.0
     flat = 1.0 if abs(slope) < 0.03 and age >= 10 else 0.0
     last_day = daily[-1] if daily else 0
+
     return {
-        "x_margin": slope - req,
-        "x_ts_margin": ts - req,
-        "x_s7_margin": slope7 - req,
-        "x_s4_margin": slope4 - req,
-        "x_logproj": math.log(proj + 0.02),
-        "x_logproj2": math.log(proj2 + 0.02),
-        "x_favr": favr * 10,
-        "x_sess": math.log(sess + 1),
-        "x_spike7": spike7,
+        "x_margin": slope - required,
+        "x_ts_margin": robust_slope - required,
+        "x_s7_margin": slope7 - required,
+        "x_s4_margin": slope4 - required,
+        "x_logproj": math.log(projection + 0.02),
+        "x_logproj2": math.log(projection2 + 0.02),
+        "x_favr": favorites_rate * 10,
+        "x_sess": math.log(session + 1),
+        "x_spike7": spike_share if m >= 7 else 0.0,
         "x_spike_gap": spike_gap,
-        "x_up": up,
-        "x_decay": decay,
+        "x_up": up_share,
+        "x_decay": post_peak,
         "x_accel": accel,
-        "x_cv": cv,
+        "x_cv": variation,
         "x_young": young,
-        "x_young_lvl": young * math.log(lvl3 + 1),
-        "x_young_favr": young * favr * 10,
-        "x_young_sess": young * math.log(sess + 1),
-        "x_young_decay": young * math.log(ydecay + 0.05),
+        "x_young_lvl": young * math.log(level3 + 1),
+        "x_young_favr": young * favorites_rate * 10,
+        "x_young_sess": young * math.log(session + 1),
+        "x_young_decay": young * math.log(young_decay + 0.05),
         "x_young_slope": young * slope,
         "x_drift": drift * 10,
-        "x_slope_stay": slope * stay,
-        "x_late": flat * stay * math.log(lvl3 + 1) * max(0.0, drift + 0.02) * 10,
-        "x_flat_lvl": flat * math.log(lvl3 + 1),
-        "x_last_ratio": math.log((last_day + 1) / (lvl7 + 1)),
+        "x_slope_stay": slope * staying,
+        "x_late": flat * staying * math.log(level3 + 1) * max(0.0, drift + 0.02) * 10,
+        "x_flat_lvl": flat * math.log(level3 + 1),
+        "x_last_ratio": math.log((last_day + 1) / (level7 + 1)),
         "x_share14": sum(daily) / max(1, visits),
-        "x_need_days": math.log(need / (lvl3 + 1) + 1) if need > 0 else 0.0,
-        "x_stay": stay,
-        "_proj2": proj2,
-        "_lvl3": lvl3,
+        "x_need_days": math.log(need / (level3 + 1) + 1) if need > 0 else 0.0,
+        "x_stay": staying,
+        "_proj2": projection2,
+        "_lvl3": level3,
     }
 
 
-def add_rank_features(rows):
-    for key, out in (("_proj2", "x_rank_proj"), ("_lvl3", "x_rank_lvl")):
-        ordered = sorted(rows, key=lambda r: r[key])
+def add_percentile_features(rows):
+    """Within-snapshot percentile ranks of projection and level."""
+    for source, target in (("_proj2", "x_rank_proj"), ("_lvl3", "x_rank_lvl")):
+        ordered = sorted(rows, key=lambda r: r[source])
         denom = max(1, len(ordered) - 1)
-        for j, r in enumerate(ordered):
-            r[out] = j / denom
+        for rank, row in enumerate(ordered):
+            row[target] = rank / denom
 
 
 def sigmoid(z):
@@ -191,7 +222,7 @@ def sigmoid(z):
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def bin_of(value, edges):
+def bin_index(value, edges):
     lo, hi = 0, len(edges)
     while lo < hi:
         mid = (lo + hi) // 2
@@ -202,62 +233,63 @@ def bin_of(value, edges):
     return lo
 
 
-def gbm_prob(model, feats, feat_names):
-    x = [bin_of(feats[f], model["edges"][f]) for f in feat_names]
+def tree_probability(model, features, names):
+    bins = [bin_index(features[name], model["edges"][name]) for name in names]
     score = model["base"]
     for tree in model["trees"]:
         node = tree
         while node[0] == "split":
-            node = node[3] if x[node[1]] <= node[2] else node[4]
+            node = node[3] if bins[node[1]] <= node[2] else node[4]
         score += model["lr"] * node[1]
     return sigmoid(score)
 
 
-def log_prob(model, feats, feat_names):
+def logistic_probability(model, features, names):
     z = model["b"]
-    for i, f in enumerate(feat_names):
-        z += model["w"][i] * (feats[f] - model["mu"][i]) / model["sd"][i]
+    for i, name in enumerate(names):
+        z += model["w"][i] * (features[name] - model["mu"][i]) / model["sd"][i]
     return sigmoid(z)
 
 
-def ensemble_prob(bundle, feats):
+def predict_probability(bundle, features):
     names = bundle["feats"]
     models = bundle["models"]
-    g_hard = (
-        gbm_prob(models["gbm_hard_7"], feats, names)
-        + gbm_prob(models["gbm_hard_21"], feats, names)
-        + gbm_prob(models["gbm_hard_42"], feats, names)
+    hard_trees = (
+        tree_probability(models["gbm_hard_7"], features, names)
+        + tree_probability(models["gbm_hard_21"], features, names)
+        + tree_probability(models["gbm_hard_42"], features, names)
     ) / 3.0
-    g_soft = gbm_prob(models["gbm_soft_11"], feats, names)
-    l_hard = log_prob(models["log_hard"], feats, names)
-    l_soft = log_prob(models["log_soft"], feats, names)
-    return 0.45 * g_hard + 0.20 * g_soft + 0.20 * l_hard + 0.15 * l_soft
+    soft_trees = tree_probability(models["gbm_soft_11"], features, names)
+    hard_log = logistic_probability(models["log_hard"], features, names)
+    soft_log = logistic_probability(models["log_soft"], features, names)
+    return 0.45 * hard_trees + 0.20 * soft_trees + 0.20 * hard_log + 0.15 * soft_log
 
 
-def expected_points(ps, length):
-    """Expected contest points for a shortlist of the given length.
+def expected_points(probs, length):
+    """Exact expected contest points for a shortlist of this length.
 
-    ps holds breakout probabilities for every eligible game, best first.
-    Breakout weeks pay 6 points split over the 0.2/0.4/0.6 bars; a
-    no-breakout week pays 5 for an empty list and 0 otherwise. The
-    expectation is exact under independence: subsets of the picks give
-    the gain, a Poisson-binomial over the rest gives missed breakouts.
+    ``probs`` holds every eligible game's breakout probability, best
+    first. A breakout week pays 6 points spread over the 0.2/0.4/0.6
+    bars; a no-breakout week pays 5 for an empty list and 0 otherwise.
+    Under independence, subsets of the picks determine the DCG gain
+    and a Poisson-binomial over the remaining games counts the
+    breakouts the list missed.
     """
     if length == 0:
         p_none = 1.0
-        for p in ps:
+        for p in probs:
             p_none *= 1.0 - p
         return p_none * 5.0
-    picks = ps[:length]
-    rest = ps[length:]
+    picks = probs[:length]
+    rest = probs[length:]
     dist = [1.0]
     for p in rest:
-        nd = [0.0] * min(11, len(dist) + 1)
+        nxt = [0.0] * min(11, len(dist) + 1)
         for k, v in enumerate(dist):
-            nd[k] += v * (1.0 - p)
-            if k + 1 < len(nd):
-                nd[k + 1] += v * p
-        dist = nd
+            nxt[k] += v * (1.0 - p)
+            if k + 1 < len(nxt):
+                nxt[k + 1] += v * p
+        dist = nxt
     total = 0.0
     for mask in range(1 << length):
         prob = 1.0
@@ -266,75 +298,70 @@ def expected_points(ps, length):
         for i in range(length):
             if (mask >> i) & 1:
                 prob *= picks[i]
-                gain += W[i]
+                gain += DISCOUNT[i]
                 correct += 1
             else:
                 prob *= 1.0 - picks[i]
         if prob == 0.0:
             continue
-        for missed, pm in enumerate(dist):
-            if pm == 0.0:
+        for missed, p_missed in enumerate(dist):
+            if p_missed == 0.0:
                 continue
-            t = correct + missed
-            if t == 0:
+            breakouts = correct + missed
+            if breakouts == 0:
                 continue
-            n = max(length, min(t, 10))
-            score = gain / IDEAL[n]
-            passed = 0
-            for bar in (0.2, 0.4, 0.6):
-                if score >= bar - 1e-9:
-                    passed += 1
-            total += prob * pm * 6.0 * passed / 3.0
+            denom_ranks = max(length, min(breakouts, 10))
+            score = gain / IDEAL_GAIN[denom_ranks]
+            passed = sum(1 for bar in (0.2, 0.4, 0.6) if score >= bar - 1e-9)
+            total += prob * p_missed * 6.0 * passed / 3.0
     return total
 
 
-def choose_length(ps, drift, bundle):
-    temp = bundle["temp"]
-    adj = []
-    for p in ps:
+def pick_length(probs, drift, bundle):
+    temperature = bundle["temp"]
+    adjusted = []
+    for p in probs:
         if 0.0 < p < 1.0:
-            adj.append(sigmoid(math.log(p / (1.0 - p)) / temp))
+            adjusted.append(sigmoid(math.log(p / (1.0 - p)) / temperature))
         else:
-            adj.append(p)
-    hard_drift = bundle.get("gate_drift_hard", -0.018)
-    if drift < hard_drift:
+            adjusted.append(p)
+    # Two-branch no-breakout gate: a hard drift branch, plus a softer
+    # branch that also needs the leading candidates to look weak.
+    if drift < bundle.get("gate_drift_hard", -0.018):
         return 0
-    if drift < bundle["gate_drift"] and sum(adj[:5]) < bundle["gate_top5"]:
+    if drift < bundle["gate_drift"] and sum(adjusted[:5]) < bundle["gate_top5"]:
         return 0
-    best_len = 0
-    best_val = -1.0
-    for length in range(0, min(10, len(adj)) + 1):
-        val = expected_points(adj, length)
-        if val > best_val:
-            best_val = val
-            best_len = length
-    if best_len == 0:
-        best_len = 1
-    return best_len
+    best_length = 0
+    best_value = -1.0
+    for length in range(0, min(10, len(adjusted)) + 1):
+        value = expected_points(adjusted, length)
+        if value > best_value:
+            best_value = value
+            best_length = length
+    return best_length if best_length > 0 else 1
 
 
 def rank_snapshot(snapshot, bundle):
     games = snapshot.get("games") or []
-    drift = week_drift(games)
+    drift = platform_drift(games)
     rows = []
-    for g in games:
-        if (g.get("visits") or 0) < 25000:
-            feats = game_features(g, drift)
-            feats["_id"] = g.get("id")
-            rows.append(feats)
+    for game in games:
+        if (game.get("visits") or 0) < ELIGIBLE_LIMIT:
+            features = build_features(game, drift)
+            features["_id"] = game.get("id")
+            rows.append(features)
     if not rows:
         return []
-    add_rank_features(rows)
-    scored = [(ensemble_prob(bundle, r), r["_id"]) for r in rows]
-    scored.sort(key=lambda t: (-t[0], str(t[1])))
-    ps = [p for p, _ in scored]
-    length = choose_length(ps, drift, bundle)
+    add_percentile_features(rows)
+    scored = [(predict_probability(bundle, row), row["_id"]) for row in rows]
+    scored.sort(key=lambda item: (-item[0], str(item[1])))
+    length = pick_length([p for p, _ in scored], drift, bundle)
     picks = []
     seen = set()
-    for _, gid in scored[:length]:
-        if gid is not None and gid not in seen:
-            seen.add(gid)
-            picks.append(gid)
+    for _, game_id in scored[:length]:
+        if game_id is not None and game_id not in seen:
+            seen.add(game_id)
+            picks.append(game_id)
     return picks[:10]
 
 
@@ -349,26 +376,26 @@ def load_bundle():
     candidates.append(os.path.join(os.getcwd(), "model.json"))
     for path in candidates:
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                return json.load(fh)
+            with open(path, "r", encoding="utf-8") as handle:
+                return json.load(handle)
         except (OSError, ValueError):
             continue
     raise RuntimeError("model.json not found")
 
 
-def process_file(in_path, out_path, bundle):
-    with open(in_path, "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
+def run_case(in_path, out_path, bundle):
+    with open(in_path, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
     picks = rank_snapshot(snapshot, bundle)
     text = json.dumps({"ranked": picks}, separators=(",", ":")) + "\n"
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    with open(out_path, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 def main(argv):
     bundle = load_bundle()
     if len(argv) >= 3:
-        process_file(argv[1], argv[2], bundle)
+        run_case(argv[1], argv[2], bundle)
         return 0
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
@@ -376,19 +403,18 @@ def main(argv):
         names = sorted(os.listdir(in_dir))
     except OSError:
         names = []
-    inputs = [n for n in names if n.endswith(".in")]
+    inputs = [name for name in names if name.endswith(".in")]
     if inputs:
         os.makedirs(out_dir, exist_ok=True)
         for name in inputs:
-            stem = name[:-3]
-            process_file(
+            run_case(
                 os.path.join(in_dir, name),
-                os.path.join(out_dir, stem + ".out"),
+                os.path.join(out_dir, name[:-3] + ".out"),
                 bundle,
             )
         return 0
     if len(argv) == 2:
-        process_file(argv[1], argv[1].rsplit(".", 1)[0] + ".out", bundle)
+        run_case(argv[1], argv[1].rsplit(".", 1)[0] + ".out", bundle)
         return 0
     return 0
 
