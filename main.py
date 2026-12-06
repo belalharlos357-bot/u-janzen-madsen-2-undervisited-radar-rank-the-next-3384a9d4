@@ -1,407 +1,261 @@
-# Undervisited Radar：预测 30 天内突破 10 万访问的小游戏（标准库，模型内嵌）。
+"""Undervisited Radar R4: rank games under 25,000 visits by 30-day breakout odds.
 
+Standard library only: 24 depth-3 boosted trees blended 0.7/0.3 with soft-label
+logistic regression over 40 features, exact expected-points list policy.
+Run as `python3 main.py <in> <out>` or with MAKEFUN_INPUT_DIR/OUTPUT_DIR set.
+"""
+
+import base64
 import bisect
 import json
 import math
 import os
 import sys
 
-# 树串字母表（3 字符 = 0..262143）。
-_ALPHA = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"
-_ALPHA_AT = {ch: i for i, ch in enumerate(_ALPHA)}
+# Fitted constants: threshold table, folded logistic weights, bit-packed trees.
+INIT = -3.502
+LRATE = 0.14
+LEAF_LO = -1.02
+LEAF_HI = 13.11
+LCB_COEF = 0.6327
+LOGIT_B = -4.981
+USED = [1, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 21, 23, 24, 25, 27, 28, 29, 30, 31, 34, 35, 37, 38, 39]
+THR_S = "0.004804,0.03456;-1.216,0.2989;-3.186,-2.463,-1.831,-1.229,-0.6824;-3.051;0.3323,0.4377,0.4585;2.821;0.3545,0.7735;6.116;0,0.4,0.6154;0.1055,0.1816,0.2095,0.2214,1.053;-0.2842,-0.1308,-0.107,-0.07351,0,0.0471,0.1045,0.1232;0.7857,0.8075,0.8314;0.6429,0.6667;0.5929;2.773,3.332,4.103;7.997;0.3274;-0.2171,-0.02739,0.001174,0.02926;-0.1335,0.07428,0.1788;0.01448,0.02033,0.03091,0.04163;0.3166,0.5157,0.5753;-0.3253,-0.07504;0.0006426,0.03883;-0.04342,0.007611;0.9033;0.3728,0.8722;0.5904,0.9033"
+LW_S = "-0.03359,2.036,-1.414,-0.1403,1.798,0.1022,0.07551,0.2746,0.5176,0.09564,0.2032,0.1796,0.855,-0.0887,-0.2529,-0.6635,-1.032,0.4075,-0.1085,-0.15,-0.09601,0.974,-0.172,0.01343,0.1105,0.02572,-0.06111,0.9034,0.6935,12.85,-0.6051,0.9655,0.07315,0.05953,-0.7844,5.843,-1.059,0.4247,0.6638,0.7344"
+PACKED = "074@|1~~Aei5LV45A@CwYycQkC>U`H5`>fp<E&u9B!&S&f|VQ-2$~omi4%cPV5HR*!ZHaUgqR4CI1s`HJV6N|Bne4)G{9jfBVdFWSu#<egO!2^lp;bR1tNo)5Q0cZ@={I>Fd!KiIZ}=y1maj|<Dh~i1g3$8D5c>-K?)Kyl$3)^2_?oBIs_zGWnsxlSU`lLC}AZ^Xc%I~2&IsSL|PQe1|dL$jW~=5_$U*J5olndgeZ9U62b)HL?EMJiwG7%2(p@r2o(Yb8bSpU2_a(z2$>SX1VUgS;}!{6qlplLB;%rBO9&&00G5h^1W7f<8aUv9hfH9~c^G4f5P}e);~<L&BFK@OhG-z-j1!3fm5PFbL|PQe1}G4dhA9phsS*kjC;"
 
-# 特征量化最小值与步长。
-FMIN = [-0.739033, -0.739033, -0.877476, -0.914968, -0.376877, -7.399051,
-        -7.463918, -3.872756, 0.067455, 0.587787, -4.442808, 0.129697,
-        0.142857, 0.0, 0.0, 0.0, -1.123993, 0.0446, 0.0, 0.0, -3.499798,
-        0.0, -0.33089, 0.693147, 3.78419, 0.004511, 2.675849, -0.241133,
-        -0.301522, -0.094288, 0.03908, -2.262004, 1.0, 0.002667, -0.661398,
-        -0.182254, -0.052169, 0.0, 0.0, 0.0]
-FSCALE = [4.68e-06, 4.68e-06, 5.96e-06, 7.94e-06, 2.3e-06, 4.37e-05,
-          3.7e-05, 1.758e-05, 7.06e-06, 1.288e-05, 1.764e-05, 3.29e-06,
-          3.27e-06, 0.00019574, 3.81e-06, 1.102e-05, 9e-06, 3.64e-06,
-          3.54e-06, 3.81e-06, 1.335e-05, 3.7e-06, 1.66e-06, 2.107e-05,
-          2.419e-05, 3.8e-06, 2.875e-05, 1.93e-06, 2.3e-06, 9.3e-07,
-          3.44e-06, 1.567e-05, 4.959e-05, 2.075e-05, 4.92e-06, 1.62e-06,
-          1.57e-06, 3.8e-06, 3.8e-06, 3.8e-06]
+THR = [[float(v) for v in part.split(",")] for part in THR_S.split(";")] if THR_S else []
+LW = [float(v) for v in LW_S.split(",")] if LW_S else []
+LEAF_STEP = (LEAF_HI - LEAF_LO) / 127.0
 
-# 树模型初始值与学习率。
-GH_INIT = -3.50228
-GH_LR = 0.08
-
-# 逻辑回归标准化参数与权重。
-LS_MU = [-0.15861, -0.16665, -0.15919, -0.16173, -0.16372, -3.0432,
-         -3.27376, -2.61761, 0.5091, 2.45989, -1.82554, 0.45828, 0.26854,
-         2.20887, 0.45568, 0.38907, 0.00885, 0.79677, 0.44025, 0.12731,
-         -0.25808, 0.05599, -0.01544, 3.65168, 8.06783, 0.54776, 6.69674,
-         -0.01097, -0.02796, 0.00506, 0.34532, -0.03807, 11.93161, 0.31057,
-         0.01508, 0.00997, 0.17369, 0.49742, 0.49684, 0.49742]
-LS_SD = [0.13663, 0.12592, 0.18289, 0.24769, 0.10681, 2.0623, 1.74286,
-         0.96016, 0.26156, 0.62009, 0.79633, 0.21888, 0.1694, 5.93003,
-         0.19391, 0.44153, 0.23274, 0.23962, 0.341, 0.33332, 0.73994,
-         0.16475, 0.04877, 1.48091, 1.30356, 0.36987, 1.59132, 0.1805,
-         0.19758, 0.02819, 0.19062, 0.42968, 4.02776, 0.48262, 0.09714,
-         0.05519, 0.07998, 0.28867, 0.28927, 0.28867]
-LS_W = [0.02261, 0.17726, -0.14302, -0.03081, 0.14023, 0.15905, 0.12151,
-        0.17873, 0.1176, 0.04308, 0.11136, 0.03918, 0.02811, -0.37733,
-        -0.01998, -0.19644, -0.177, 0.10276, -0.06711, -0.01837, 0.01141,
-        0.07978, -0.02124, 0.00015, 0.08733, 0.02465, -0.0828, 0.18197,
-        0.16428, 0.19262, -0.03213, 0.25573, 0.15647, 0.04638, -0.02993,
-        0.16277, -0.07497, 0.11386, 0.14193, 0.15164]
-LS_B = -3.97209
-
-# 90 棵树的前序编码串。
-TREES = (
-    'N1EoAN6BaGNrybZLvL/LvXJNoFcFLwHHLvZUNcfPAN89aoLwcSLyUYNrybZLvTOLwes',
-    'N1CRaNcL5DNuDmaLvOfLv/uN8dxQLvUlLwNUNcfPANtvraLw1ILxHBNvC5FLvSbLwmu',
-    'N1CRaNlD5QNuDmaLvNBLvZALwsLN6F8GN8dxQLvRKLweuNfnl1LxhOLvTa',
-    'N6BaGNuDmaNf2lFLvYSLvMFN6w/ZLvR0LwysNfnl1NttrPLw7OLwR4LvPo',
-    'N1CRaNcL5DNuDmaLvOqLv++N8dxQLvUsLwykNvzWgLvRTNBS47Lw6ILwPN',
-    'N6BaGNrybZLvMgNuylCLvQ3LwoGNaFVnN1H9aLvWjLwmWNd7EcLwIaLvT6',
-    'N6CyZNgrBONf4MJLwjvLvPPNe000Lw0aLvNmNvyreLvPgNshP8LvUvLwtF',
-    'N6BaGNuDmaNf2lFLvYYLvN3N5rwiLvRFLwszNfnl1N8cPOLw2yLwsCLvPs',
-    'N1EoANlrpkNstaGLvNcLvXPNruEJLvVNLwB8NtvraLvRrNBQ49LvZVLwt/',
-    'N6BaGNuDmaNr+a8LvMBLvVnNsOUVLvS3LwulN8cPONgsvVLw69LvU3Nr32CLvRjLwnK',
-    'N6CyZNrybZNgrBOLvYzLvMCNf4W4LwbTLvOJNvyreLvPoNruEJLw2DLwoO',
-    'N1CRaNrybZNyq4BLw0LLvNaNuylCLvRJLwnDNtvraNx76BLw2ELvQKNfnl1LwjoLvSK',
-    'N6ILHNrr1BNyq4BLw2cLvMvN8fWwLvSFLwaRNfnl1NtvraLvYILwvILvRJ',
-    'N6BaGNuylCNgxk/LvMULvWdNgrBOLwiHLvTvNd7EcNioDoLwfQLvT6LvPP',
-    'N6BaGNlD5QNf3ULLvWZLvMNLw7TNd7EcNr32CLvQBLwfjLvP/',
-    'N6BaGNuylCNgxk/LvN1LvXANgrBOLwpnLvUnN8cPONpqz0LwboLvVyNfnl1LwekLvRK',
-    'N6w/ZNgrBONc2zJLwhCLvRSLvMYNe000N8dxQLvW3LwDhNetytLvNxLw6M',
-    'N6BaGNrybZLvN1Nno62LwhmLvS8NgyHUN6ILHLw2SLwjzNr+a8LvP1Lw0a',
-    'NrugWNDW4wLvMGN8ikrLvSrLw9YNnDwlNywlyLvPCLwc0LvOO',
-    'NruEJN6ILHNc1qFLw6BLvQpNaE9zLvVILwajNBO2QNf4W4Lw6OLvOQNgvNjLwj7Lv+O',
-    'NhNFjLvNCNnDwlNrfVmLvQMLwaaLvOC',
-    'NhNFjLvNHNnDwlN8dxQLvYbLwaULvOP',
-    'N6sepNvubrN1rQsLvX2LwbgLvNJNhP6yLvP4N9HdJLv/XLwcW',
-    'N4mE8NeytyLvNONhQJeLwblLvWNNvy50NmuqTLw7lLvOvNhYJ9LwnHLw2x',
-    'N6ILHNcL5DN8nPRLvS6Lw3kN8cPOLvWELwoHNtvraLvQ8Nfnl1LwhyLvT2',
-    'Nrr1BN6ILHNyq4BLw69LvNWLw6UNf4W4N1rQsLvRrLwixNno62LvOzLw33',
-    'NnDwlNtnEENyq4BLw0PLvOXNyx+wLwhlLw0HLvOb',
-    'NshP8No+UJLvNxLw2bN8dxQNBW4wLvRDLw2GNguvyLwdmLvZv',
-    'N6ILHNgtqINf4MJLweHLvXENr/5rLvRfLw5xNC+5HNvy+ULvUzLwfyNpRcMLw3kLvPd',
-    'NnDwlNshP8Nyq4BLw7HLvOaNuDmaLw2HLwkzLvOn',
-    'NhNFjLvOuNnDwlNr32CLvQcLw5ULvPH',
-    'N4FyHNuylCNCU4TLvSaLw1yNrybZLvX3Lwi+Nd7EcN8cPOLw3hLwicLvSL',
-    'NqjGXNCY8mNruEJLw0MLwhqNtxcRLvRsLw3ANgs8tN8gN7LvVpLwjIN0GOOLvPpLw5/',
-    'NnDwlNpkMMNny/RLv/WLwC7NioDoLw3cLvT1LvOL',
-    'NtnEELvOGN86BrLvOsNnDwlLw63LvPR',
-    'N4FyHNcL5DNgt63Lw4nLvRvN8c5iLvWwLwjBNtvraLvS4Nfnl1LwcZLvTx',
-    'N7w+kNyE7rNbekRLv+PLvPvN8dxQLvPrLw8HNgyHUNr32CLvTqLw9QNvIAxLvPmLvZZ',
-    'Nrr1BNc1qFLwb6N6ILHLvOILw3/NuDmaNukx8Lw4fLvS0Nc26ILvUtLwjb',
-    'N9HdJNDU4TNtDeGLvPALv/NNqexXLvR4LwbbNsOUVNd0m2LvPBLw5ZNf4W4LwnLLv+i',
-    'NhNFjLvPaNhQJeNf41yLwyPLvWJNejIjLwckLv+q',
-    'NhNFjLvPgNot7lLvPqNgvNjLw7oLvXI',
-    'N4mE8LvOSNe000N8dxQLvW2LwlXNf3ChLvQoLw2N',
-    'NrugWNc1qFNhQJeLwbYLv+2NuPrzLvQcLw4uNd0m2NcvzgLvPhLwd6Nf3ULLwtDLw3g',
-    'N87baNny7vLvO8N2GoxLvTJLw4INhNFjLvQ0NhQJeLwpPLw1A',
-    'Nrr1BNyq4BLw8wN6ILHLvNALw2ZN8dxQNi9SaLvSWLw5yNgvymLw9TLv+F',
-    'NnDwlNnsjaN4rt7Lw89LvWkNgtZaLwksLv/ILvPO',
-    'NDBZeNgrBONyww8LwjnLvVpLvOfNoGwDNbpUYLvWVLwfnN1H9aLvWFLw9i',
-    'NitytNyx0hNrr1BLvV/LwlxNDBZeLvPILw0HN8pWvLvOTNhUhkLvUnLwcn',
-    'NhNFjLvQ4NhQJeNf41yLwwLLvWhN4FyHLvZrLw69',
-    'NshP8LvOQNywlyNkp3zLw2ZLvPWNyxGULwfALw0T',
-    'NaPujNnDwlNpYVHLw78LvZlLvQvN8uYvLvZiNi9SaLvLiLv+g',
-    'NDBZeNgrBON9JQRLvVCLw7uLvOgN8cPONgsvVLw4iLvRfNnsjaLv/TLwbf',
-    'N8gN7NBW4wNgxk/LvNkLw5SNtvraLvSsLwa7NgvNjNnsjaLv/ZLwg9Nc2ZKLw7WLvSA',
-    'NhNFjLvQqNhQJeNf41yLwrlLvWEN5LrNLv/CLwcn',
-    'NnDwlNpkMMNnwuTLvWNLwp+Ne000Lw9MLv+hLvQy',
-    'N86BrLvOqNukx8N7p04LvXTLwavNuylCLvRSLw42',
-    'NnDwlNpkMMNgt63LwpjLw07N5LrNLv+MLw8mLvQI',
-    'NhNFjLvQKNhXc9NywlyLvTPLwjJNDBZeLvPrLw2M',
-    'NtnEELvQ9NuDmaN7npXLvOqLw24NCM4ELwgFLv+e',
-    'Nc4O0NywlyLvRWNCnZXLvTlLwc/Ni4X5NavnNLvPCLw3CN8uYvLvPsLw57',
-    'NrybZNd0iUNbQKjLvNkLw2aNyC5jLvVjLw6wNuylCNyE7rLvVyLw63NhSIiLvVELwhM',
-    'Nrr1BNzh3EN8ldALvZNLwcYN6ILHLvO9Lw0ANguvyNnuB1Lv/qLwdhNpUzQLvS8Lw3l',
-    'Nf4W4Nf3scNejIjLwbyLvRvNiJYJLwgiLvUGN0CYDLvOgNoMV7LvWNLw76',
-    'Nf4W4Nf3scNejIjLw7jLvS6NCnZXLvUwLwcHN4FyHNgs8tLw1HLvRmNcc3hLw5vLvUn',
-    'N6sepLvQzN3t+xNhP6yLvSeLw75N5H0yLvQjLw2n',
-    'NnDwlNf4W4Nf3scLvZcLweaNoCzlLvQ4Lw10LvRl',
-    'NDu0ELvQFNC+5HN1tEmLwfPLw1BNpRcMLv+sLvP8',
-    'Nf4W4Nd0iUNoBp6Lw7KLvQjNiJYJLwgJLvUMN1EoAN9JQRLvPbLv+WNc6bJLw9hLvX6',
-    'NaPujN6ILHN3qS6Lw2lLvVpNtvraLvTxLwbaNqqo4LvNiNpNJrLvWhLw9F',
-    'N6sepLvQVNBBZeNoKQ7LwixLvXeNukx8Lw4TLvXR',
-    'N8cPONc3EGNvzDfLvVsLwbtN5LrNLvOyLw1mNaLkoNBS47LvZSLwbRNCK1GLw5VLvT4',
-    'N6sepLvR2N7eH2NhYJ9LwogLvXRNe000Lw9NLv+j',
-    'N86BrNny7vLvOUNsOUVLvXnLw5bNot7lLvRbNgvNjLw5ZLvYU',
-    'NnDwlNpGhRNetytLvYoLwejNoGwDLw3TLvXRLvRD',
-    'NBS47Nf4W4NitytLw6fLvQvNbJJSLvPMLw0TNDY8mNgpFLLvSLLw9wNc4O0Lw2JLvSe',
-    'NshP8No+UJLvPWLw2PNywlyN8uYvLvR8Lw2qNieNfLw0zLwcB',
-    'NarwMNny7vLvOLN2CyRLvXBLw5jN7z9tNDK3LLw5CLvUwNaPujLwacLvUi',
-    'NhNFjLvRWNhQJeNf41yLwkDLvWQNgs8tLw6sLv+1',
-    'NaMfXN8dxQNoZNmLvUZLw98NBQ49Lv/0LwalNc2ZKNf3ChLvVsLwatNgqYvLv/GLvQ6',
-    'Nd0cjNd02uNaF2KLvW3Lw8kLvNmN9NEON9GliLw0wLwabNgxRnLvPTLw5D',
-    'N8cPONpUzQNBY8mLvP5Lv+oNpYVHLweBLvU8Nukx8NBO2QLvVBLwcmNaLkoLw3DLvUi',
-    'NgyHUNd0f+NejIjLw6yLvPlN9NEOLw5MLvUhNu6bLLv/XLvQm',
-    'Nf4W4NoGwDNd0cjLv/GLwiuNhXc9Lw5cLvTBNBO2QNuDmaLvO6Lw5rNd1qoLvUHLw4M',
-    'Nc4soNvASYN3jdKLw8DLvTFNf3ChLvUWLwb+N6F8GNgs8tLw1KLvOyNavnNLvQYLw3v',
-    'Ngs8tNeytyN1ubWLw9wLvQ2NshP8LvYcLwgqNaLkoNaHN/LvZ9Lw9GNi9SaLvQELw3p',
-    'Nd02uN8dxQLvWnLwd5Nd0cjNr/5rLvOOLw0LNiheNLv+8Lw6a',
-    'N87baNc4soNc41pLvWFLw4YLvPGNbekRNioDoLwdqLvWsNqielLw3mLvXN',
-    'N8cPONgsvVNalYZLvVkLwajN6ILHLvOELv+xNukx8NBO2QLvXsLwanNuylCLvTSLw2U',
-    'Nf4W4NCY8mN3ptiLv/7Lw9LLvSXN6ILHNc5e1Lv+TLvP8NgxRnLw6+LvSx',
-    'NoGwDNeIjINDu0ELvToLwaSNsOUVLvPXLw1gNvzDfLvPqNpkMMLw8XLvXI',
-)
+RANK_W = [1.0 / math.log2(i + 2) for i in range(10)]
+RANK_DEN = [sum(RANK_W[:k]) for k in range(11)]
 
 
-def _sigmoid(z):
-    # 稳定逻辑函数。
-    if z >= 0.0:
-        return 1.0 / (1.0 + math.exp(-z))
-    e = math.exp(z)
-    return e / (1.0 + e)
-
-
-def _code3(text, at):
-    # 读 3 字符块。
-    return (_ALPHA_AT[text[at]] * 4096 + _ALPHA_AT[text[at + 1]] * 64
-            + _ALPHA_AT[text[at + 2]])
-
-
-def parse_tree(text):
-    # 前序树串 -> 嵌套元组。
-    def walk(at):
-        tag = text[at]
-        if tag == "L":
-            return (_code3(text, at + 1) - 131072) / 1024.0, at + 4
-        feat = _ALPHA_AT[text[at + 1]]
-        q = _code3(text, at + 2)
-        left, nxt = walk(at + 5)
-        right, nxt = walk(nxt)
-        return (feat, q, left, right), nxt
-
-    node, _ = walk(0)
-    return node
-
-
-def tree_value(node, x, fmin, fscale):
-    # 走到叶子。
-    while isinstance(node, tuple):
-        feat, q, left, right = node
-        node = left if x[feat] <= fmin[feat] + q * fscale[feat] else right
-    return node
-
-
-_PARSED_TREES = [parse_tree(t) for t in TREES]
-
-
-def model_probs(rows):
-    # 概率 = 0.7 树 + 0.3 逻辑回归。
-    probs = []
-    for row in rows:
-        x = row["x"]
-        score = GH_INIT
-        for tree in _PARSED_TREES:
-            score += GH_LR * tree_value(tree, x, FMIN, FSCALE)
-        p_tree = _sigmoid(score)
-        z = LS_B
-        for j in range(len(x)):
-            z += LS_W[j] * (x[j] - LS_MU[j]) / LS_SD[j]
-        probs.append(0.7 * p_tree + 0.3 * _sigmoid(z))
-    return probs
-
-
-def _median(vals):
-    ordered = sorted(vals)
-    n = len(ordered)
+def _med(vals):
+    s = sorted(vals)
+    n = len(s)
     if n == 0:
         return 0.0
-    mid = n // 2
-    if n % 2:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
 def _mean(vals):
     return sum(vals) / len(vals) if vals else 0.0
 
 
-def _slope_ls(ys):
-    # 最小二乘斜率。
+def _slope(ys):
     n = len(ys)
     if n < 2:
         return 0.0
-    xbar = (n - 1) / 2.0
-    ybar = _mean(ys)
-    num = 0.0
-    den = 0.0
+    xb, yb = (n - 1) / 2.0, _mean(ys)
+    num = den = 0.0
     for i, y in enumerate(ys):
-        dx = i - xbar
-        num += dx * (y - ybar)
+        dx = i - xb
+        num += dx * (y - yb)
         den += dx * dx
-    return num / den if den > 0.0 else 0.0
+    return num / den if den > 0 else 0.0
 
 
 def _slope_ts(ys):
-    # Theil-Sen 斜率。
     n = len(ys)
     if n < 5:
-        return _slope_ls(ys)
-    pair = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            pair.append((ys[j] - ys[i]) / (j - i))
-    return _median(pair)
+        return _slope(ys)
+    return _med([(ys[j] - ys[i]) / (j - i) for i in range(n) for j in range(i + 1, n)])
 
 
 def _need_growth(level, need):
-    # 二分解达标日增长率。
-    if level <= 0.0:
+    # Constant daily growth reaching `need` more visits in 30 days (bisection).
+    if level <= 0:
         return 0.5
     lo, hi = -0.2, 1.0
     for _ in range(40):
         mid = (lo + hi) / 2.0
-        if abs(mid) < 1e-9:
-            total = level * 30.0
-        else:
-            total = level * (1.0 + mid) * ((1.0 + mid) ** 30 - 1.0) / mid
-        if total < need:
+        tot = level * 30 if abs(mid) < 1e-9 else level * (1 + mid) * ((1 + mid) ** 30 - 1) / mid
+        if tot < need:
             lo = mid
         else:
             hi = mid
     return (lo + hi) / 2.0
 
 
-def _as_float(value, fallback=0.0):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return fallback
+def _sig(z):
+    return 1.0 / (1.0 + math.exp(-z)) if z >= 0 else math.exp(z) / (1.0 + math.exp(z))
 
 
-def _daily_of(game):
-    raw = game.get("daily_visits") if isinstance(game, dict) else None
+def _daily(game):
+    raw = game.get("daily_visits")
     if not isinstance(raw, list):
         return []
-    return [_as_float(v, 0.0) for v in raw]
+    out = []
+    for v in raw:
+        try:
+            out.append(max(float(v), 0.0))
+        except (TypeError, ValueError):
+            out.append(0.0)
+    return out
 
 
-def platform_drift(games):
-    # 成熟游戏斜率中位数。
-    full = []
-    recent = []
-    for game in games:
-        if not isinstance(game, dict):
+def _visits(game):
+    try:
+        return float(game.get("visits", 25000))
+    except (TypeError, ValueError):
+        return 25000.0
+
+
+def _num(game, key):
+    try:
+        return float(game.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _drift(games):
+    # Platform drift: median log-slope of established games (full window, last 7).
+    full, recent = [], []
+    for g in games:
+        if _visits(g) < 25000:
             continue
-        if _as_float(game.get("visits"), 0.0) < 25000.0:
+        d = _daily(g)
+        if len(d) < 2:
             continue
-        daily = _daily_of(game)
-        if len(daily) < 2:
-            continue
-        logs = [math.log(v + 5.0) for v in daily]
-        full.append(_slope_ls(logs))
-        recent.append(_slope_ls(logs[-7:]))
+        logs = [math.log(v + 5) for v in d]
+        full.append(_slope(logs))
+        recent.append(_slope(logs[-7:]))
     if len(full) < 20:
         return 0.0, 0.0
-    return _median(full), _median(recent)
+    return _med(full), _med(recent)
 
 
-def snapshot_rows(games):
-    # 40 维特征（37 + 3 百分位）。
-    drift, drift7 = platform_drift(games)
+def snapshot_rows(snap):
+    # ([(game_id, 40 features)], drift, drift7) for games under 25,000 visits.
+    games = snap.get("games") if isinstance(snap, dict) else None
+    if not isinstance(games, list):
+        return [], 0.0, 0.0
+    drift, drift7 = _drift(games)
     rows = []
-    for game in games:
-        if not isinstance(game, dict):
+    aux = []
+    for g in games:
+        if not isinstance(g, dict) or "id" not in g:
             continue
-        gid = game.get("id")
-        if not isinstance(gid, str):
+        visits = _visits(g)
+        if visits >= 25000:
             continue
-        visits = _as_float(game.get("visits"), 25000.0)
-        if visits >= 25000.0:
-            continue
-        daily_all = _daily_of(game)
-        if not daily_all:
-            daily_all = [0.0]
-        width = len(daily_all)
+        dall = _daily(g) or [0.0]
+        width = len(dall)
         try:
-            age = int(game.get("days_since_release"))
+            age = int(g.get("days_since_release"))
         except (TypeError, ValueError):
             age = width
-        keep = min(age, width) if age >= 1 else width
-        if keep < 1:
-            keep = 1
-        d = daily_all[width - keep:]
+        keep = max(min(age, width) if age >= 1 else width, 1)
+        d = dall[width - keep:]
         n = len(d)
-        logs = [math.log(v + 5.0) for v in d]
-        s_full = _slope_ls(logs)
-        s_ts = _slope_ts(logs)
-        s_7 = _slope_ls(logs[-7:])
-        s_4 = _slope_ls(logs[-4:])
-        s_first = _slope_ls(logs[:max(2, n // 2)])
-        lv3 = _mean(d[-3:])
-        lv7 = _mean(d[-7:])
-        last = d[-1]
-        fav = _as_float(game.get("favorites"), 0.0)
-        sess = _as_float(game.get("avg_session_min"), 0.0)
+        logs = [math.log(v + 5) for v in d]
+        s_full, s_ts = _slope(logs), _slope_ts(logs)
+        s_7, s_4 = _slope(logs[-7:]), _slope(logs[-4:])
+        s_first = _slope(logs[:max(2, n // 2)])
+        lv3, lv7, last = _mean(d[-3:]), _mean(d[-7:]), d[-1]
+        fav = _num(g, "favorites")
+        sess = _num(g, "avg_session_min")
         need = 100000.0 - visits
         need_rate = need / 30.0
-        ratio = lv3 / need_rate if need_rate > 0.0 else 3.0
+        ratio = lv3 / need_rate if need_rate > 0 else 3.0
         gr = _need_growth(max(lv3, 1.0), need)
-        s_sh = drift + (s_full - drift) * (n / (n + 6.0))
+        s_sh6 = drift + (s_full - drift) * (n / (n + 6.0))
+        s_sh = drift + (s_full - drift) * (n / (n + 12.0))
         fav_rate = (fav + 10.0) / (visits + 250.0)
-        stay01 = _sigmoid(8.0 * (fav_rate - 0.055) + 0.12 * (sess - 15.0))
-        stay = (math.log(fav_rate / (1.0 - fav_rate))
-                + 0.5 * math.log(max(sess, 0.5)))
-        gc = min(max(s_sh, -0.04), 0.22)
-        proj_c = (lv3 * 30.0 / need if abs(gc) < 1e-9 else
-                  lv3 * (1.0 + gc) * ((1.0 + gc) ** 30 - 1.0) / gc / need)
+        fr = min(max(fav_rate, 1e-9), 1.0 - 1e-9)
+        stay01 = _sig(8.0 * (fav_rate - 0.055) + 0.12 * (sess - 15.0))
+        stay = math.log(fr / (1.0 - fr)) + 0.5 * math.log(max(sess, 0.5))
+        gc = min(max(s_sh6, -0.04), 0.22)
+        proj_c = lv3 * 30.0 / need if abs(gc) < 1e-9 else lv3 * (1 + gc) * ((1 + gc) ** 30 - 1) / gc / need
         tau = 3.0 + 9.0 * stay01
-        cur = lv3
-        grown = 0.0
+        cur, grown = lv3, 0.0
         for t in range(1, 31):
-            cur *= 1.0 + drift + (s_sh - drift) * math.exp(-t / tau)
+            cur *= 1.0 + drift + (s_sh6 - drift) * math.exp(-t / tau)
             grown += cur
         proj_d = grown / need
         tail7 = d[-7:]
-        tail_sum = sum(tail7)
-        spike_share = max(tail7) / tail_sum if tail_sum > 0.0 else 0.0
-        med = _median(d)
-        spike_gap = (max(d) - med) / (med + 10.0)
-        up = (sum(1 for i in range(n - 1) if d[i + 1] > d[i]) / (n - 1)
-              if n >= 2 else 0.0)
-        dmean = _mean(d)
-        cv = (math.sqrt(_mean([(v - dmean) ** 2 for v in d])) / dmean
-              if dmean > 0.0 else 0.0)
-        if n >= 3:
-            roll_peak = max(_mean(d[i:i + 3]) for i in range(n - 2))
-            decay = lv3 / roll_peak if roll_peak > 0.0 else 1.0
-        else:
-            decay = 1.0
+        ts7 = sum(tail7)
+        spike_share = max(tail7) / ts7 if ts7 > 0 else 0.0
+        md = _med(d)
+        spike_gap = (max(d) - md) / (md + 10.0)
+        up = sum(1 for i in range(n - 1) if d[i + 1] > d[i]) / (n - 1) if n >= 2 else 0.0
+        dm = _mean(d)
+        cv = math.sqrt(_mean([(v - dm) ** 2 for v in d])) / dm if dm > 0 else 0.0
+        rp = max(_mean(d[i:i + 3]) for i in range(n - 2)) if n >= 3 else 0.0
+        decay = lv3 / rp if rp > 0 else 1.0
         peak_at = max(range(n), key=lambda i: d[i])
         peak_rec = (n - 1 - peak_at) / max(n, 1)
         young = 1.0 if n <= 4 else 0.0
-        share14 = sum(daily_all) / visits if visits > 0.0 else 1.0
+        share14 = sum(dall) / visits if visits > 0 else 1.0
         log_ratio = math.log(ratio + 0.02)
         x = [s_full - gr, s_ts - gr, s_7 - gr, s_4 - gr, s_sh - gr,
-             math.log(max(proj_c, 1e-6)), math.log(max(proj_d, 1e-6)),
-             log_ratio, fav_rate * 10.0, math.log(max(sess, 0.5)), stay,
-             stay01, spike_share, spike_gap, up, cv, s_4 - s_first, decay,
-             peak_rec, young, young * log_ratio, young * stay01,
-             young * (s_sh - gr), math.log(age + 1) if age + 1 > 0 else 0.0,
-             math.log(visits + 10.0), share14,
+             math.log(max(proj_c, 1e-6)), math.log(max(proj_d, 1e-6)), log_ratio,
+             fav_rate * 10.0, math.log(max(sess, 0.5)), stay, stay01, spike_share,
+             spike_gap, up, cv, s_4 - s_first, decay, peak_rec, young,
+             young * log_ratio, young * stay01, young * (s_sh - gr),
+             math.log(age + 1), math.log(visits + 10), share14,
              math.log(need / (lv3 + 1.0)), drift * 10.0, drift7 * 10.0,
              s_sh * stay01, stay01 * math.exp(-abs(s_sh) * 8.0),
              math.log((last + 5.0) / (lv7 + 5.0)), float(n), lv3 / 1000.0,
              s_full, s_sh, gr]
-        rows.append({"id": gid, "x": x, "_pct_src": (proj_d, lv3, ratio)})
+        rows.append((str(g["id"]), x))
+        aux.append((proj_d, lv3, ratio))
     for k in range(3):
-        vals = sorted(row["_pct_src"][k] for row in rows)
-        denom = max(len(vals), 1)
-        for row in rows:
-            row["x"].append(bisect.bisect_left(vals, row["_pct_src"][k]) / denom)
-    for row in rows:
-        del row["_pct_src"]
-    return rows, drift
+        vals = sorted(a[k] for a in aux)
+        den = max(len(vals), 1)
+        for (_, x), a in zip(rows, aux):
+            x.append(bisect.bisect_left(vals, a[k]) / den)
+    return rows, drift, drift7
 
 
-# 名次权重与前缀和。
-_RANK_W = [1.0 / math.log2(i + 2) for i in range(10)]
-_RANK_DEN = [sum(_RANK_W[:k]) for k in range(11)]
+_TREES = None
+
+
+def _trees():
+    global _TREES
+    if _TREES is not None:
+        return _TREES
+    raw = base64.b85decode(PACKED.encode("ascii"))
+    total = len(raw) * 8
+    bits = int.from_bytes(raw, "big")
+    pos = [0]
+
+    def take(nbits):
+        v = (bits >> (total - pos[0] - nbits)) & ((1 << nbits) - 1)
+        pos[0] += nbits
+        return v
+
+    def build():
+        if take(1):
+            return ("L", take(7))
+        ui, ti = take(5), take(4)
+        return ("N", ui, ti, build(), build())
+
+    _TREES = [build() for _ in range(24)]
+    return _TREES
+
+
+def predict_probability(x, drift, drift7):
+    # Blended probability; quiet weeks penalise young games (LCB term).
+    score = INIT
+    for tree in _trees():
+        node = tree
+        while node[0] == "N":
+            _, ui, ti, left, right = node
+            node = left if x[USED[ui]] <= THR[ui][ti] else right
+        score += LRATE * (LEAF_LO + node[1] * LEAF_STEP)
+    z = LOGIT_B + sum(w * v for w, v in zip(LW, x))
+    p = 0.7 * _sig(score) + 0.3 * _sig(z)
+    n = x[32]
+    if drift < -0.005 and drift7 < -0.008 and n <= 5:
+        pc = min(max(p, 0.01), 0.99)
+        p = min(max(p - LCB_COEF * math.sqrt(pc * (1.0 - pc)) / math.sqrt(n), 0.0), 1.0)
+    return p
 
 
 def _rest_dist(rest):
-    # 其余突破个数分布。
     dist = [0.0] * 11
     dist[0] = 1.0
     for p in rest:
@@ -416,25 +270,21 @@ def _rest_dist(rest):
 
 
 def _expected_points(probs):
-    # 各名单长度期望分。
     adj = []
     for p in probs:
-        clipped = min(max(p, 1e-6), 1.0 - 1e-6)
-        adj.append(_sigmoid(math.log(clipped / (1.0 - clipped)) / 0.8))
+        c = min(max(p, 1e-6), 1.0 - 1e-6)
+        adj.append(_sig(math.log(c / (1.0 - c)) / 0.8))
     out = []
-    top_len = min(10, len(adj))
-    for length in range(top_len + 1):
+    for length in range(min(10, len(adj)) + 1):
         head = adj[:length]
         dist = _rest_dist(adj[length:])
-        expect = 0.0
+        exp = 0.0
         for mask in range(1 << length):
-            prob = 1.0
-            gain = 0.0
-            hits = 0
+            prob, gain, hits = 1.0, 0.0, 0
             for i in range(length):
                 if (mask >> i) & 1:
                     prob *= head[i]
-                    gain += _RANK_W[i]
+                    gain += RANK_W[i]
                     hits += 1
                 else:
                     prob *= 1.0 - head[i]
@@ -443,91 +293,69 @@ def _expected_points(probs):
             for miss in range(11):
                 if dist[miss] < 1e-12:
                     continue
-                total_brk = hits + miss
-                if total_brk == 0:
+                tb = hits + miss
+                if tb == 0:
                     pts = 5.0 if length == 0 else 0.0
                 else:
-                    score = gain / _RANK_DEN[max(length, min(total_brk, 10))]
-                    pts = 2.0 * ((score >= 0.2) + (score >= 0.4)
-                                 + (score >= 0.6))
-                expect += prob * dist[miss] * pts
-        out.append(expect)
+                    sc = gain / RANK_DEN[max(length, min(tb, 10))]
+                    pts = 2.0 * ((sc >= 0.2) + (sc >= 0.4) + (sc >= 0.6))
+                exp += prob * dist[miss] * pts
+        out.append(exp)
     return out
 
 
-def choose_picks(rows, drift, probs):
-    # 空周门 + 期望分选长。
+def rank_games(rows, drift, drift7):
     if not rows:
         return []
-    order = sorted(range(len(rows)), key=lambda i: (-probs[i], rows[i]["id"]))
-    ranked_ids = [rows[i]["id"] for i in order]
-    ranked_ps = [float(probs[i]) for i in order]
-    if drift < -0.018:
+    scored = [(predict_probability(x, drift, drift7), gid) for gid, x in rows]
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    probs = [p for p, _ in scored]
+    if (drift + drift7) / 2.0 < -0.0175 or (drift < -0.018 and drift7 < -0.018) \
+            or (drift < -0.015 and drift7 < -0.015 and sum(probs[:5]) < 1.0):
         return []
-    if drift < -0.015 and sum(ranked_ps[:5]) < 1.0:
-        return []
-    expects = _expected_points(ranked_ps)
-    best = max(expects)
-    length = max(i for i, e in enumerate(expects) if e >= best - 0.25)
+    ex = _expected_points(probs)
+    best = max(ex)
+    length = max(i for i, e in enumerate(ex) if e >= best - 0.25)
     if length == 0:
         length = 1
-    return ranked_ids[:length]
+    return [gid for _, gid in scored[:length]]
 
 
-def rank_snapshot(snap):
-    games = snap.get("games") if isinstance(snap, dict) else None
-    if not isinstance(games, list):
-        games = []
-    rows, drift = snapshot_rows(games)
-    if not rows:
-        return []
-    return choose_picks(rows, drift, model_probs(rows))
+def solve(snap):
+    rows, drift, drift7 = snapshot_rows(snap)
+    return rank_games(rows, drift, drift7)
 
 
-def _load_snapshot(path):
-    with open(path, "rb") as fh:
-        raw = fh.read()
-    snap = json.loads(raw.decode("utf-8-sig"))
-    return snap if isinstance(snap, dict) else {}
-
-
-def _save_answer(path, picks):
-    folder = os.path.dirname(path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    text = json.dumps({"ranked": picks}, separators=(",", ":"),
-                      ensure_ascii=False) + "\n"
-    with open(path, "wb") as fh:
-        fh.write(text.encode("utf-8"))
-
-
-def _run_file(in_path, out_path):
+def _solve_file(in_path, out_path):
     try:
-        picks = rank_snapshot(_load_snapshot(in_path))
-    except Exception:
-        picks = []
-    _save_answer(out_path, picks)
+        with open(in_path, "r", encoding="utf-8-sig") as f:
+            snap = json.load(f)
+    except (OSError, ValueError):
+        snap = {}
+    picks = solve(snap)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"ranked": picks}, separators=(",", ":")) + "\n")
 
 
 def main(argv):
     args = argv[1:]
     if len(args) >= 2:
-        _run_file(args[0], args[1])
+        _solve_file(args[0], args[1])
         return 0
-    in_dir = (os.environ.get("MAKEFUN_INPUT_DIR")
-              or os.environ.get("INPUT_DIR") or "/input")
-    out_dir = (os.environ.get("MAKEFUN_OUTPUT_DIR")
-               or os.environ.get("OUTPUT_DIR") or "/output")
-    try:
-        names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
-    except OSError:
-        names = []
-    for name in names:
-        src = os.path.join(in_dir, name)
-        if os.path.isfile(src):
-            _run_file(src, os.path.join(out_dir, name[:-3] + ".out"))
+    if len(args) == 1:
+        out = args[0][:-3] + ".out" if args[0].endswith(".in") else args[0] + ".out"
+        _solve_file(args[0], out)
+        return 0
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    if os.path.isdir(in_dir):
+        os.makedirs(out_dir, exist_ok=True)
+        for name in sorted(os.listdir(in_dir)):
+            if name.endswith(".in"):
+                _solve_file(os.path.join(in_dir, name),
+                            os.path.join(out_dir, name[:-3] + ".out"))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    sys.exit(main(sys.argv))
